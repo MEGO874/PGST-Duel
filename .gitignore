@@ -1,0 +1,6 @@
+/local/
+/release/
+/tests/build/
+*.user
+*.pdb
+__pycache__/
