@@ -16,8 +16,26 @@ namespace PGST
         public const string Exe=Name+"-Win64-Shipping.exe";
         public const string Bin=Name+@"\Binaries\Win64\";
         const string Api=@"Engine\Binaries\ThirdParty\Steamworks\Steamv164\Win64\steam_api64.dll";
-        const string Original="AAE6CB98BA6A8CC109CA9708174995A997B34C9E2D7AD2C29D2068F2975AE1B7";
-        const string Redirected="821412C624816E337F442A91640A2078871C0EA06FFBB06E7F50AE5E1161FC5E";
+        sealed class GameBuild
+        {
+            internal readonly string Id, Original, Redirected;
+            internal readonly int SaveFolderOffset;
+            internal GameBuild(string id, string original, string redirected, int saveFolderOffset)
+            {
+                Id=id;
+                Original=original;
+                Redirected=redirected;
+                SaveFolderOffset=saveFolderOffset;
+            }
+        }
+        static readonly GameBuild[] SupportedBuilds = {
+            new GameBuild("27263398", "AAE6CB98BA6A8CC109CA9708174995A997B34C9E2D7AD2C29D2068F2975AE1B7",
+                "821412C624816E337F442A91640A2078871C0EA06FFBB06E7F50AE5E1161FC5E", 0x793b998),
+            new GameBuild("27430232", "9C657B7870BDF0CB08D55B69C1507CF6ADCF12938B225BD1109D7616CC5AA082",
+                "6DC8081B9BF3DD4F99B99236B86041691E0BC76E5DFBF1DE3364CBF8376DFDC8", 0x793a568)
+        };
+        GameBuild preparedBuild;
+        public string BuildId { get { return preparedBuild == null ? null : preparedBuild.Id; } }
         const string Marker="PGST-Native-27263398";
         public readonly string Source,Data,Game;
         public string SteamDll { get { return Path.Combine(Source,Api); } }
@@ -73,9 +91,9 @@ namespace PGST
                 s.CopyTo(memory); return memory.ToArray();
             }
         }
-        static IEnumerable<string> Entries()
+        static IEnumerable<string> Entries(GameBuild build)
         {
-            foreach(string line in Encoding.ASCII.GetString(Resource("manifest")).Split('\n'))
+            foreach(string line in Encoding.ASCII.GetString(Resource("manifest"+build.Id)).Split('\n'))
                 if(line.Trim().Length>65) yield return line.Trim();
         }
         static Dictionary<string,string> Files()
@@ -93,13 +111,21 @@ namespace PGST
                 if((File.Exists(p)||Directory.Exists(p)) && (File.GetAttributes(p)&FileAttributes.ReparsePoint)!=0)
                     throw new IOException(Setup.T("Choose a local folder without links for PGST Native.","Выберите локальную папку без символических ссылок."));
         }
-        public void Validate()
+        GameBuild Validate()
         {
             string path=Path.Combine(Source,Bin+Exe);
-            if(!File.Exists(path) || Hash(path)!=Original || !File.Exists(SteamDll) ||
-                Hash(SteamDll)!="711B03B7A971C5DDEC556C503CBF43DA29BFD0F4D89ABCA1B54953019D96B6CD")
-                throw new IOException(Setup.T("Requires Steam build 27263398 (1.0.1.3088). Verify the game in Steam or use a matching mod build.","Нужна сборка Steam 27263398 (1.0.1.3088). Проверьте файлы в Steam или используйте совместимую версию мода."));
+            string hash=File.Exists(path) ? Hash(path) : null;
+            var build=Array.Find(SupportedBuilds, b=>b.Original==hash);
+            if(build!=null && File.Exists(SteamDll) &&
+                Hash(SteamDll)=="711B03B7A971C5DDEC556C503CBF43DA29BFD0F4D89ABCA1B54953019D96B6CD")
+                return build;
+            string version=hash==null ? "?" : (FileVersionInfo.GetVersionInfo(path).FileVersion ?? "?");
+            throw new IOException(Setup.T("Steam game files are unsupported or incomplete. Detected version: "+version+
+                ". Supported builds: 27263398 and 27430232. Finish the Steam update and verify the files.",
+                "Сборка игры не поддерживается или загружена не полностью. Версия файла: "+version+
+                ". Поддерживаются сборки Steam 27263398 и 27430232. Дождитесь обновления Steam и проверьте файлы."));
         }
+        internal string DetectBuildId() { return Validate().Id; }
         void CheckOwner(bool create)
         {
             CheckPath(Data);
@@ -112,37 +138,42 @@ namespace PGST
             if(!File.Exists(flag)||File.ReadAllText(flag)!=Marker) throw new IOException(Setup.T("The duel data folder is not recognized. Move the app to an empty folder.","Не удалось определить папку дуэли. Укажите пустую папку установки."));
             CheckPath(Game);
         }
-        void Backup(string path)
+        string BackupPath(string path)
         {
-            if(!File.Exists(path)) return;
             string dest=Path.Combine(Data,"Previous",Guid.NewGuid().ToString("N")+"-"+Path.GetFileName(path));
             CheckPath(dest);
             Directory.CreateDirectory(Path.GetDirectoryName(dest));
-            File.Move(path,dest);
+            return dest;
+        }
+        void Backup(string path)
+        {
+            if(File.Exists(path)) File.Move(path,BackupPath(path));
         }
         // The Steam Cloud path lives outside Unreal's -UserDir. Only the copy gets a new
         // save-folder name. Check the exact input literal and the entire resulting image.
-        static void RedirectSave(string path)
+        static void RedirectSave(string path,GameBuild build)
         {
-            const int offset=0x793b998;
             var check=Encoding.Unicode.GetBytes("AllianceArts\0");
             var folder=Encoding.Unicode.GetBytes("PGSTNative01\0");
             using(var f=new FileStream(path,FileMode.Open,FileAccess.ReadWrite,FileShare.None))
             {
-                f.Position=offset;
+                f.Position=build.SaveFolderOffset;
                 foreach(var b in check) if(f.ReadByte()!=b) throw new InvalidDataException(Setup.T("Save location could not be isolated.","Не удалось отделить сохранения дуэли."));
-                f.Position=offset;
+                f.Position=build.SaveFolderOffset;
                 f.Write(folder,0,folder.Length);
             }
-            if(Hash(path)!=Redirected) throw new InvalidDataException(Setup.T("Copy failed save isolation check.","Проверка отдельного пути сохранений не пройдена."));
+            if(Hash(path)!=build.Redirected) throw new InvalidDataException(Setup.T("Copy failed save isolation check.","Проверка отдельного пути сохранений не пройдена."));
         }
         public string SavedSource { get { return Path.Combine(Data,"game.path"); } }
         const string Portable04="0D56ADF4E50506C21963ECD3F21D9E980497ADEB3A2B40975925C95A8562754E";
+        const string Portable041="57EBEFD94D558ED2DEB4B6CC30E3753C308380A2C7181FC96A13968310C69472";
+        const string Portable050="7C3FBC18BA1BBEC6DD6665988C7D535D5F9805FA8A649D893E1782B0D6345274";
+        const string Portable051Preview="5DCBE8214BF1CB6862C83656167BA30A310614C4D96F5D7A20107B676D67427B";
         bool OwnsLauncher(string exe,string hash)
         {
             string receipt=Path.Combine(Data,"launcher.sha256");
             CheckPath(receipt);
-            return File.Exists(exe) && (hash==Portable04 ||
+            return File.Exists(exe) && (hash==Portable04 || hash==Portable041 || hash==Portable050 || hash==Portable051Preview ||
                 (File.Exists(receipt) && File.ReadAllText(receipt)==hash));
         }
         void SaveSetting(string path,string value)
@@ -186,27 +217,11 @@ namespace PGST
         }
         public void Prepare()
         {
-            Validate();
+            preparedBuild=null;
             EnsureStopped();
+            var build=Validate();
             CheckOwner(true);
-            foreach(string line in Entries())
-            {
-                string name=line.Substring(65), expected=line.Substring(0,64);
-                string src=Path.Combine(Source,name), dest=Path.Combine(Game,name);
-                CheckPath(dest);
-                if(File.Exists(dest) && Hash(dest)==(name==Bin+Exe ? Redirected:expected)) continue;
-                Directory.CreateDirectory(Path.GetDirectoryName(dest));
-                string temp=Path.Combine(Data,Guid.NewGuid().ToString("N")+".part");
-                try
-                {
-                    File.Copy(src,temp);
-                    if(Hash(temp)!=expected) throw new IOException(Setup.T("Unexpected game file "+name+". Verify Steam build 27263398.","Неожиданный файл "+name+". Проверьте сборку Steam 27263398."));
-                    if(name==Bin+Exe) RedirectSave(temp);
-                    Backup(dest);
-                    File.Move(temp,dest);
-                }
-                finally { if(File.Exists(temp)) File.Delete(temp); }
-            }
+            UpdateGameFiles(build);
             foreach(var item in Files())
             {
                 byte[] bytes=Resource(item.Value);
@@ -217,6 +232,38 @@ namespace PGST
                 Backup(path);
                 Directory.CreateDirectory(Path.GetDirectoryName(path));
                 using(var output=new FileStream(path,FileMode.CreateNew,FileAccess.Write)) output.Write(bytes,0,bytes.Length);
+            }
+            preparedBuild=build;
+        }
+        void UpdateGameFiles(GameBuild build)
+        {
+            var staged=new List<KeyValuePair<string,string>>();
+            try
+            {
+                foreach(string line in Entries(build))
+                {
+                    string name=line.Substring(65), expected=line.Substring(0,64);
+                    string src=Path.Combine(Source,name), dest=Path.Combine(Game,name);
+                    CheckPath(dest);
+                    if(File.Exists(dest) && Hash(dest)==(name==Bin+Exe ? build.Redirected:expected)) continue;
+                    string temp=Path.Combine(Data,Guid.NewGuid().ToString("N")+".part");
+                    staged.Add(new KeyValuePair<string,string>(temp,dest));
+                    File.Copy(src,temp);
+                    if(Hash(temp)!=expected) throw new IOException(Setup.T("Unexpected game file "+name+". Finish updating or verify the game in Steam.",
+                        "Файл "+name+" не совпадает со сборкой. Дождитесь обновления Steam или проверьте файлы."));
+                    if(name==Bin+Exe) RedirectSave(temp,build);
+                }
+                foreach(var file in staged)
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(file.Value));
+                    if(File.Exists(file.Value)) File.Replace(file.Key,file.Value,BackupPath(file.Value));
+                    else File.Move(file.Key,file.Value);
+                }
+            }
+            finally
+            {
+                foreach(var file in staged)
+                    if(File.Exists(file.Key)) File.Delete(file.Key);
             }
         }
         public static void EnsureStopped()
@@ -229,7 +276,7 @@ namespace PGST
             EnsureStopped();
             string image=Path.Combine(Live,Exe);
             CheckPath(image);
-            if(Hash(image)!=Redirected) throw new IOException(Setup.T("Duel copy not verified.","Проверка копии дуэли не пройдена."));
+            if(preparedBuild==null || Hash(image)!=preparedBuild.Redirected) throw new IOException(Setup.T("Duel copy not verified.","Проверка копии дуэли не пройдена."));
             string user=Path.Combine(Data,"Profile");
             CheckPath(user);
             Directory.CreateDirectory(user);
@@ -254,11 +301,12 @@ namespace PGST
                 using(var ms=new MemoryStream(Resource(item.Value)))
                     if(File.Exists(path)&&Hash(path)==Hash(ms)) File.Delete(path);
             }
-            foreach(string line in Entries())
+            foreach(var build in SupportedBuilds)
+            foreach(string line in Entries(build))
             {
                 string name=line.Substring(65), path=Path.Combine(Game,name);
                 CheckPath(path);
-                if(File.Exists(path) && Hash(path)==(name==Bin+Exe?Redirected:line.Substring(0,64)))
+                if(File.Exists(path) && Hash(path)==(name==Bin+Exe?build.Redirected:line.Substring(0,64)))
                     File.Delete(path);
             }
         }

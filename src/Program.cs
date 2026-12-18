@@ -4,7 +4,7 @@ using System.IO;
 using System.Threading;
 using System.Windows.Forms;
 
-[assembly: System.Reflection.AssemblyVersion("0.4.1.0")]
+[assembly: System.Reflection.AssemblyVersion("0.5.1.0")]
 [assembly: System.Reflection.AssemblyProduct("PGST Native")]
 [assembly: System.Reflection.AssemblyTitle("PGST Native Duel")]
 namespace PGST
@@ -17,9 +17,17 @@ namespace PGST
             try
             {
 #if TEST
+                if (args.Length == 2 && args[0] == "--seed-campaign")
+                {
+                    var campaign = new CampaignStore(args[1], "101", CampaignCoordinator.Ruleset);
+                    var initial = campaign.LoadOrCreate("102");
+                    campaign.Commit(initial.Revision, Guid.NewGuid(), "102", "101", 29, 0);
+                    return 0;
+                }
                 if (args.Length != 3 || args[0] != "--bridge")
                     throw new ArgumentException("Test usage: --bridge <dir> <session>");
-                using (var test = new Bridge(args[1], args[2], null))
+                using (var test = new Bridge(args[1], args[2], null, Environment.GetEnvironmentVariable("PGST_TEST_CAMPAIGN_ROOT"),
+                    Environment.GetEnvironmentVariable("PGST_TEST_GAME_BUILD") ?? "27430232"))
                 {
                     while (!File.Exists(Path.Combine(args[1], "bridge.stop")))
                     {
@@ -85,8 +93,12 @@ namespace PGST
                         install.Prepare();
                     }
                     string token = Guid.NewGuid().ToString("N");
-                    using (var bridge = new Bridge(install.Live, token, install.SteamDll))
-                    using (var process = Process.Start(install.LaunchInfo(token)))
+                    string saves = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                        "PGST Native", "Saves", "v1");
+                    var start = install.LaunchInfo(token);
+                    start.EnvironmentVariables["PGST_DUEL_PROGRESSION"] = "1";
+                    using (var bridge = new Bridge(install.Live, token, install.SteamDll, saves, install.BuildId))
+                    using (var process = Process.Start(start))
                     {
                         if (process == null) throw new IOException(Setup.T("The game failed to start.","Не удалось запустить игру."));
                         while (!process.WaitForExit(30)) bridge.Tick();

@@ -12,18 +12,26 @@ namespace PGST
     internal sealed class Bridge : IDisposable
     {
         const int Idle = 0, Waiting = 1, Joining = 2, Connected = 3, Disconnected = 4;
-        const int BadCode = 5, LinkError = 6, ClipboardError = 7;
-        const string HostHeader = "N4H|", GuestHeader = "N4B|";
+        const int BadCode = 5, LinkError = 6, ClipboardError = 7, WrongBuild = 8;
+        const int FriendRequired = 9, SameAccount = 10;
+        const string HostHeader = "N6H|", GuestHeader = "N6B|";
         readonly string fromGame, toGame, session, dll;
+        readonly string invitePrefix;
         readonly Stopwatch clock = Stopwatch.StartNew();
-        readonly byte[] buffer = new byte[512];
+        readonly byte[] buffer = new byte[512], progressBuffer = new byte[8192];
+        readonly string progressFromGame, progressToGame, campaignRoot;
+        CampaignCoordinator campaign;
+        ulong campaignConnection;
+        string progressSent, progressPublished;
+        long nextProgressWrite, progressSequence;
+        string progressEpoch = "0";
         Link link;
         int role, status, sequence;
         long beat, nextWrite, nextSend, handshake;
         string action = "idle", ours = "0", peer = "0", sent, published, initialLinkStatus;
         bool invalid;
 
-        public Bridge(string directory, string token, string steamDll)
+        public Bridge(string directory, string token, string steamDll, string savesRoot = null, string buildId = "27430232")
         {
             Guid id;
             if (!Guid.TryParseExact(token, "N", out id) || token != id.ToString("N"))
@@ -32,6 +40,10 @@ namespace PGST
             dll = steamDll;
             fromGame = Path.Combine(directory, "out.txt");
             toGame = Path.Combine(directory, "in.txt");
+            progressFromGame = Path.Combine(directory, "progress.out");
+            progressToGame = Path.Combine(directory, "progress.in");
+            campaignRoot = savesRoot;
+            invitePrefix = "N6-" + buildId + "-";
         }
 
         internal static bool Valid(string snapshot)
@@ -52,9 +64,9 @@ namespace PGST
 
         // New invite prefix prevents accidental pairing with the old companion.
         // Link itself retains its authenticated PGST1 / PGSTL1 transport.
-        static void CopyInvite(string original)
+        void CopyInvite(string original)
         {
-            string code = "N4-" + original;
+            string code = invitePrefix + original;
 #if TEST
             File.WriteAllText(Environment.GetEnvironmentVariable("PGST_TEST_CODE_FILE"), code, Encoding.ASCII);
 #else
@@ -62,8 +74,9 @@ namespace PGST
 #endif
         }
 
-        static string ReadInvite()
+        string ReadInvite(out bool wrongBuild)
         {
+            wrongBuild = false;
 #if TEST
             string code = File.ReadAllText(Environment.GetEnvironmentVariable("PGST_TEST_CODE_FILE"), Encoding.ASCII);
 #else
@@ -71,9 +84,13 @@ namespace PGST
 #endif
             if (code.Length > 256) return null;
             code = code.Trim();
-            if (!code.StartsWith("N4-PGST1.", StringComparison.Ordinal) &&
-                !code.StartsWith("N4-PGSTL1.", StringComparison.Ordinal)) return null;
-            return code.Substring(3);
+            if (!code.StartsWith(invitePrefix + "PGST1.", StringComparison.Ordinal) &&
+                !code.StartsWith(invitePrefix + "PGSTL1.", StringComparison.Ordinal))
+            {
+                wrongBuild = code.StartsWith("N6-", StringComparison.Ordinal) || code.StartsWith("N5-", StringComparison.Ordinal);
+                return null;
+            }
+            return code.Substring(invitePrefix.Length);
         }
 
         void Close(int reason)
@@ -85,6 +102,8 @@ namespace PGST
             peer = "0";
             sent = null;
             invalid = false;
+            ResetCampaign();
+            campaign = null;
             if (old != null) old.Dispose();
         }
 
@@ -95,11 +114,17 @@ namespace PGST
             if (command == "join")
             {
                 string code;
-                try { code = ReadInvite(); }
+                bool wrongBuild;
+                try { code = ReadInvite(out wrongBuild); }
                 catch (Exception) { status = ClipboardError; return; }
-                if (code == null) { status = BadCode; return; }
+                if (code == null) { status = wrongBuild ? WrongBuild : BadCode; return; }
                 try { link = Link.Join(dll, code); }
                 catch (ArgumentException) { status = BadCode; return; }
+                catch (SteamInviteException error)
+                {
+                    status = error.SameAccount ? SameAccount : FriendRequired;
+                    return;
+                }
                 role = 2;
                 status = Joining;
             }
@@ -115,8 +140,46 @@ namespace PGST
             link.Received += Receive;
         }
 
+        void ResetCampaign()
+        {
+            if (campaign != null) campaign.Close();
+            campaignConnection = 0;
+            progressSent = progressPublished = null;
+            progressEpoch = "0";
+            progressSequence = 0;
+        }
+
+        void BindCampaign()
+        {
+            if (campaignRoot == null || campaignConnection == link.ConnectionId) return;
+            ResetCampaign();
+            if (!link.Connected) return;
+            ulong me = link.LocalSteamId, other = link.RemoteSteamId;
+#if TEST
+            if (me == 0)
+            {
+                // Loopback identities are independent of the two ephemeral ports.
+                me = role == 1 ? 101UL : 102UL;
+                other = role == 1 ? 102UL : 101UL;
+            }
+#endif
+            if (me == 0 || other == 0 || me == other) { invalid = true; return; }
+            if (campaign == null) campaign = new CampaignCoordinator(role,
+                id => new CampaignStore(campaignRoot, id.ToString(CultureInfo.InvariantCulture), CampaignCoordinator.Ruleset));
+            campaignConnection = link.ConnectionId;
+            progressEpoch = Guid.NewGuid().ToString("N");
+            campaign.Open(role == 1 ? me : other, role == 1 ? other : me);
+        }
+
         void Receive(string message)
         {
+            if (message.StartsWith("N6P|", StringComparison.Ordinal))
+            {
+                BindCampaign();
+                if (campaign == null || message.Length > 1028) { invalid = true; return; }
+                campaign.Receive(message.Substring(4));
+                return;
+            }
             string expected = role == 1 ? GuestHeader : HostHeader;
             if (!message.StartsWith(expected, StringComparison.Ordinal) ||
                 !Valid(message.Substring(expected.Length))) { invalid = true; return; }
@@ -124,13 +187,51 @@ namespace PGST
             status = Connected;
         }
 
-        string ReadGame()
+        void ExchangeProgress(long now)
+        {
+            BindCampaign();
+            if (campaign == null || invalid) return;
+            campaign.Tick();
+            string input = ReadGame(progressFromGame, progressBuffer);
+            if (input != null && input.EndsWith("\n", StringComparison.Ordinal))
+            {
+                string[] fields = input.TrimEnd('\n').Split('|');
+                long sequence;
+                if (fields.Length == 4 && fields[0] == session && fields[1] == progressEpoch &&
+                    Int64.TryParse(fields[2], NumberStyles.None, CultureInfo.InvariantCulture, out sequence) &&
+                    sequence > progressSequence)
+                {
+                    progressSequence = sequence;
+                    campaign.Local(fields[3]);
+                }
+            }
+            string outgoing = campaign.Outbound;
+            if (!String.IsNullOrEmpty(outgoing) && outgoing != progressSent)
+            {
+                link.Send("N6P|" + outgoing);
+                progressSent = outgoing;
+            }
+        }
+
+        void PublishProgress(long now)
+        {
+            if (campaignRoot == null) return;
+            string value = campaign == null ? "5,0,0" : campaign.LocalState;
+            if (value == progressPublished && now < nextProgressWrite) return;
+            if (WriteAtomic(progressToGame, session + "|" + progressEpoch + "|" + value))
+            {
+                progressPublished = value;
+                nextProgressWrite = now + 200;
+            }
+        }
+
+        static string ReadGame(string path, byte[] buffer)
         {
             try
             {
-                if (!File.Exists(fromGame) || (File.GetAttributes(fromGame) & FileAttributes.ReparsePoint) != 0)
+                if (!File.Exists(path) || (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
                     return null;
-                using (var f = new FileStream(fromGame, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
                 {
                     long length = f.Length;
                     if (length < 40 || length > buffer.Length) return null;
@@ -145,7 +246,7 @@ namespace PGST
 
         void ReadCommand()
         {
-            string line = ReadGame();
+            string line = ReadGame(fromGame, buffer);
             if (line == null) return;
             string[] fields = line.Split('|');
             int seq;
@@ -174,6 +275,7 @@ namespace PGST
             if (invalid) { Close(LinkError); return; }
             if (link.Connected)
             {
+                if (campaignRoot != null) ExchangeProgress(now);
                 if (sent == null) handshake = now;
                 if (status != Connected && now - handshake > 15000) { Close(LinkError); return; }
                 if (ours != sent || now >= nextSend)
@@ -185,6 +287,7 @@ namespace PGST
             }
             if (!link.Connected && initialLinkStatus != link.Status)
             {
+                if (campaignConnection != 0) ResetCampaign();
                 // Link keeps a lost host's listener open for a fresh guest nonce.
                 peer = "0";
                 status = Disconnected;
@@ -197,22 +300,30 @@ namespace PGST
             string value = role + "|" + status + "|" + peer;
             if (now < nextWrite && value == published) return;
             string line = session + "|" + (++beat).ToString(CultureInfo.InvariantCulture) + "|" + value;
-            string temp = toGame + "." + Guid.NewGuid().ToString("N") + ".part";
+            if (WriteAtomic(toGame, line))
+            {
+                published = value;
+                nextWrite = now + 200;
+            }
+        }
+
+        static bool WriteAtomic(string path, string line)
+        {
+            string temp = path + "." + Guid.NewGuid().ToString("N") + ".part";
             bool written = false;
             try
             {
-                if (File.Exists(toGame) && (File.GetAttributes(toGame) & FileAttributes.ReparsePoint) != 0) return;
+                if (File.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return false;
                 using (var f = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                 {
                     written = true;
                     byte[] bytes = Encoding.ASCII.GetBytes(line);
                     f.Write(bytes, 0, bytes.Length);
                 }
-                if (File.Exists(toGame)) File.Replace(temp, toGame, null);
-                else File.Move(temp, toGame);
+                if (File.Exists(path)) File.Replace(temp, path, null);
+                else File.Move(temp, path);
                 written = false;
-                published = value;
-                nextWrite = now + 200;
+                return true;
             }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
@@ -222,6 +333,7 @@ namespace PGST
                 catch (IOException) { }
                 catch (UnauthorizedAccessException) { }
             }
+            return false;
         }
 
         public void Tick()
@@ -233,6 +345,7 @@ namespace PGST
             }
             catch (Exception) { Close(LinkError); }
             Publish(clock.ElapsedMilliseconds);
+            PublishProgress(clock.ElapsedMilliseconds);
         }
 
         public void Dispose() { Close(Idle); }

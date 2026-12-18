@@ -13,6 +13,11 @@ internal class InstallChecks
         string source=Install.Find();
         Require(!String.IsNullOrEmpty(source),"Steam detection");
         string data=Path.GetFullPath(args[0]);
+        if(args.Length==2 && args[1]=="build")
+        {
+            Console.WriteLine(new Install(source,data).DetectBuildId());
+            return;
+        }
         if(args.Length==2 && args[1]=="setup")
         {
             SetupTest(source,data);

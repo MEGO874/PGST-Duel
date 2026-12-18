@@ -95,7 +95,7 @@ static class BridgeTests
             Write(a, ah, "1|local|10");
             h.Tick();
             string code = File.ReadAllText(clipboard);
-            Check(Is(a,ah,"1|1|0") && code.StartsWith("N4-PGSTL1."), "host ready");
+            Check(Is(a,ah,"1|1|0") && code.StartsWith("N6-27430232-PGSTL1."), "host ready");
             Write(b, bh, "2|join|20");
             Until(() => Is(a,ah,"1|3|20") && Is(b,bh,"2|3|10"), h, g);
             Console.WriteLine("PASS command sequence, startup and mutual first snapshots");
@@ -133,22 +133,22 @@ static class BridgeTests
 
             Write(a,ah,"3|local|0");
             h.Tick();
-            using (var bad = Link.Join(null, File.ReadAllText(clipboard).Substring(3)))
+            using (var bad = Link.Join(null, File.ReadAllText(clipboard).Substring("N6-27430232-".Length)))
             {
                 var timer = Stopwatch.StartNew();
                 while (!bad.Connected && timer.ElapsedMilliseconds < 1000) { h.Tick(); bad.Tick(); }
                 Check(bad.Connected, "test peer failed to connect");
-                bad.Send("N4H|0");
+                bad.Send("N6H|0");
                 Until(() => Is(a,ah,"0|6|0"), h);
             }
             Write(a,ah,"4|local|1");
             h.Tick();
-            using (var bad = Link.Join(null, File.ReadAllText(clipboard).Substring(3)))
+            using (var bad = Link.Join(null, File.ReadAllText(clipboard).Substring("N6-27430232-".Length)))
             {
                 var timer = Stopwatch.StartNew();
                 while (!bad.Connected && timer.ElapsedMilliseconds < 1000) { h.Tick(); bad.Tick(); }
                 Check(bad.Connected, "test peer failed to connect");
-                bad.Send("N4B|0|join|4");
+                bad.Send("N6B|0|join|4");
                 Until(() => Is(a,ah,"0|6|0"), h);
             }
             Check(File.Exists(clipboard), "missing fake clipboard");
@@ -157,6 +157,14 @@ static class BridgeTests
             g.Tick();
             Check(Is(b,bh,"0|7|0"), "clipboard failure");
             Console.WriteLine("PASS wrong role, malformed peer message and clipboard failure");
+            File.WriteAllText(clipboard, code.Replace("27430232","27263398"));
+            Write(b,bh,"6|join|1");
+            g.Tick();
+            Check(Is(b,bh,"0|8|0"), "incompatible Steam build accepted");
+            File.WriteAllText(clipboard, "N5-" + code.Substring("N6-27430232-".Length));
+            Write(b,bh,"7|join|1");
+            g.Tick();
+            Check(Is(b,bh,"0|8|0"), "incompatible mod version accepted");
         }
         Console.WriteLine("RESULT: PASS native bridge (loopback only)");
     }

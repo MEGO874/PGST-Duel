@@ -21,6 +21,50 @@ local function tr(a,b) if ru then return a else return b end end
 local function language()
     ru=StaticFindObject("/Script/Engine.Default__KismetInternationalizationLibrary"):GetCurrentLanguage():ToString():sub(1,2)=="ru"
 end
+local progressionEnabled=os.getenv("PGST_DUEL_PROGRESSION")=="1"
+local progress={phase=0,generation=0,epoch="0"}
+local progressSequence,progressAction=0,nil
+local function readProgress()
+    if not progressionEnabled then return end
+    local f=io.open(root.."/progress.in","rb")
+    if not f then return end
+    local data=f:read(2048) or ""
+    f:close()
+    local epoch,csv=data:match("^"..token.."|([a-f0-9]+)|([%d,%-]+)$")
+    if not csv then return end
+    local a={}
+    for value in csv:gmatch("%-?%d+") do a[#a+1]=tonumber(value) end
+    if a[1]~=5 or not a[3] then return end
+    if epoch~=progress.epoch then progressAction=nil end
+    progress={epoch=epoch,generation=a[2],phase=a[3],revision=a[4],award=a[17],
+        oldLevel=a[18],oldLimit=a[19],oldHand=a[20],oldDraw=a[21]}
+    if #a~=21 then return end
+    progress.mine={xp=a[5],level=a[7],limit=a[8],hand=a[9],draw=a[10],nextXp=a[11]}
+    progress.other={xp=a[6],level=a[12],limit=a[13],hand=a[14],draw=a[15],nextXp=a[16]}
+end
+local function writeProgress(kind,values)
+    local row=kind..","..progress.generation
+    if values then row=row..","..table.concat(values,",") end
+    if progressAction==row then return true end
+    local f=io.open(root.."/progress.out","wb")
+    if not f then return end
+    progressSequence=progressSequence+1
+    f:write(table.concat({token,progress.epoch,progressSequence,row},"|"),"\n")
+    if f:close() then progressAction=row return true end
+end
+local function progressMessage(isHost)
+    if progress.phase==5 then return tr("Сохраняем прогресс","Saving progress") end
+    if progress.phase==7 then
+        if isHost then return tr("Ошибка сохранения · F9 Повторить · F8 Выйти","Save failed · F9 Retry · F8 Exit") end
+        return tr("Хост не сохранил прогресс · F8 Выйти","Host could not save progress · F8 Exit")
+    end
+    if progress.phase==8 then return tr("Ошибка прогресса · F8 Меню","Progress error · F8 Menu") end
+    if progress.phase==9 and isHost then
+        return tr("Резервная копия №","Backup revision ")..(progress.revision or 0)..
+            tr(" · F9 Восстановить · F8 Отмена"," · F9 Restore · F8 Cancel")
+    end
+    if progress.phase==9 then return tr("Хост восстанавливает сейв","Host is restoring the save") end
+end
 local function glasses(m)
     local h=m.GlassPlacementHandler
     return {h:GetGlassLeft(),h:GetGlassCenter(),h:GetGlassRight()}
@@ -41,7 +85,7 @@ local function read()
     if f then
         local data=f:read(520) or ""
         f:close()
-        local n,r,s,msg=data:match("^"..token.."|(%d+)|([012])|([0-7])|([%d,]+)$")
+        local n,r,s,msg=data:match("^"..token.."|(%d+)|([012])|(%d+)|([%d,]+)$")
         if n and tonumber(n)>beat then
             beat,seen=tonumber(n),os.clock()
             role,status,peer=tonumber(r),tonumber(s),{}
@@ -200,6 +244,7 @@ local function leave(reason)
     log(reason)
     pcall(releaseInputs)
     pcall(fallback)
+    if progressionEnabled then nativeClearProfile() end
     action("leave")
 end
 local function guarded(fn)
@@ -226,13 +271,13 @@ local function nextCard()
     if #pool==0 then for i=1,10 do pool[i]=i end end
     return skill(table.remove(pool,math.random(#pool)))
 end
-local function prepare(m)
+local function prepare(m,profile)
     if game.pool then return end
     local s=first("BCS_PlayerProgressSubsystem")
     if not s or not skill(1) or not skill(10) then return end
     game.pool={}
     local b,p=m.Bartender.DrinkerStatus,m.Player.DrinkerStatus
-    b:SetAlcoholMax(p.AlcoholMax)
+    if not profile then b:SetAlcoholMax(p.AlcoholMax) end
     -- A first-turn trick requires at least one point, most require two.
     p:SetCurrentAlcohol(2,false)
     b:SetCurrentAlcohol(2,false)
@@ -240,8 +285,9 @@ local function prepare(m)
     local firstId=math.random(1,2)
     s:AddCurrentSkillItem(skill(firstId))
     for i=1,10 do if i~=firstId then table.insert(game.pool,i) end end
-    s:AddCurrentSkillItem(nextCard())
+    for i=2,profile and profile.draw or 2 do s:AddCurrentSkillItem(nextCard()) end
     log("private hand "..#s.CurrentSkillItems)
+    return true
 end
 RegisterHook("/Script/Bacchus.BCS_DrinkDataAsset:GetAdditionalSkillRandom",function() end,function()
     if active() and game.pool and round and round.done then
@@ -541,6 +587,7 @@ local function processPending(m,p)
         end
     end
     q.skip=#p.remote==0 or #p.own==0
+    if progressionEnabled then nativeTrackRound(m,q,#p.own,#p.remote) end
     q.done=true
     q.seconds=nil
     publish()
@@ -785,20 +832,101 @@ local function backToTitle(newId)
     local pc=getpc()
     if not pc then return end
     releaseInputs()
+    if progressionEnabled then nativeClearProfile() end
     restartId=newId
     menuKey,exitKey,againKey=nil,nil,nil
     if not newId then action("leave") end
     game,round,pending=nil,nil,nil
     StaticFindObject("/Script/Engine.Default__GameplayStatics"):OpenLevel(pc,FName("/Game/Bacchus/Maps/Boot"),true,"")
 end
+local function profileStatus()
+    local p=progress.mine
+    if not p then return "" end
+    local xp=p.nextXp>=0 and (p.xp.." / "..(p.xp+p.nextXp).." XP") or (p.xp.." XP · "..tr("макс.","max"))
+    return tr("Ур. ","Lv. ")..p.level.." · "..xp.." · "..tr("лимит ","limit ")..p.limit
+end
+local function savedStatus()
+    local p=progress.mine
+    if not p or not progress.oldLevel then return "" end
+    local caption=tr("Сохранено · +","Saved · +")..progress.award.." XP"
+    if p.level~=progress.oldLevel then caption=caption..tr(" · Ур. "," · Lv. ")..progress.oldLevel.." → "..p.level end
+    if p.limit~=progress.oldLimit then caption=caption..tr(" · Лимит "," · Limit ")..progress.oldLimit.." → "..p.limit end
+    if p.hand~=progress.oldHand then caption=caption..tr(" · Рука "," · Hand ")..progress.oldHand.." → "..p.hand end
+    return caption
+end
+local function prepareProgress(m,q,h)
+    local w=viewport("WB_Choise_C")
+    if w and viewport("WB_MainGame_DrinkDeckBonus_C") then
+        enable(w,false)
+        q.locked=w
+    end
+    if progress.phase==1 then
+        local rules=nativeProgressRules()
+        if rules then writeProgress("rules",rules) end
+    elseif progress.phase==2 and w and q.locked then
+        if not game.pool and nativeApplyProfile(m,progress.mine,progress.other) and prepare(m,progress.mine) then
+            local a,b=m.Player.DrinkerStatus,m.Bartender.DrinkerStatus
+            if game.role==2 then a,b=b,a end
+            local s=first("BCS_PlayerProgressSubsystem")
+            game.applied={a.AlcoholMax,b.AlcoholMax,s:GetHandLimit(),#s.CurrentSkillItems}
+            log("profile "..progress.generation.." "..progress.revision.." "..progress.mine.xp.." "..progress.mine.level.." "..progress.mine.limit.." "..progress.other.level.." "..progress.other.limit)
+        end
+        if game.applied then writeProgress("applied",game.applied) end
+    elseif progress.phase==3 and game.pool then
+        game.profileReady=true
+        unlockOffer(q)
+        return true
+    end
+    hud(h,progressMessage(game.role==1) or tr("Загружаем прогресс","Loading progression"))
+end
 local function run(m,h)
     local now=os.clock()
-    if exitKey then backToTitle() return end
+    if exitKey then
+        if progressionEnabled and progress.phase==7 and not game.exitWithoutSave then
+            exitKey=false
+            game.exitWithoutSave=true
+        else
+            backToTitle()
+            return
+        end
+    end
     if game.lost then
         hud(h,tr("Нет связи  F8  Меню","Offline  F8  Menu"))
         return
     end
     if game.finished then
+        if progressionEnabled then
+            if progress.epoch==game.progressEpoch and progress.generation~=game.generation and progress.phase==1 then
+                backToTitle(game.id+1)
+                return
+            end
+            if status~=3 then
+                hud(h,tr("Связь потеряна · F8 Меню","Disconnected · F8 Menu"))
+                return
+            end
+            if againKey then
+                againKey=nil
+                if progress.phase==6 then
+                    if writeProgress("next") then game.again=true end
+                elseif progress.phase==7 then
+                    progressAction=nil
+                    writeProgress("retry")
+                end
+            end
+            local caption=progressMessage(game.role==1)
+            if game.resultIncomplete then
+                caption=tr("Не удалось подтвердить итог · F8 Меню","Could not confirm result · F8 Menu")
+            end
+            if progress.phase==7 and game.exitWithoutSave then
+                caption=tr("F8 ещё раз, чтобы выйти без сохранения","Press F8 again to exit without saving")
+            end
+            if not caption and progress.phase==6 then
+                caption=(game.resultLabel or "").." · "..savedStatus().."\n"..(game.again and tr("Ждём друга · F8 Меню","Waiting · F8 Menu") or
+                    tr("F9 Реванш · F8 Меню","F9 Rematch · F8 Menu"))
+            end
+            hud(h,caption or tr("Сверяем результат","Checking result"))
+            return
+        end
         if status~=3 then leave("disconnected") return end
         if againKey then game.again=true againKey=nil end
         if game.again and peer[1]==game.id and peer[15]==1 then
@@ -821,10 +949,12 @@ local function run(m,h)
     if not m then return end
     if not game.seated then seat(m) return end
     linkGameplay()
-    if not game.renamed and valid(m.Board) and valid(m.Board.Widget) then
+    if not game.renamed and (not progressionEnabled or game.profileReady) and valid(m.Board) and valid(m.Board.Widget) then
         local board=m.Board.Widget:GetUserWidgetObject()
         if valid(board) and valid(board.Score_Fam) and valid(board.Score_Fam.TextBlock_Name) then
-            board.Score_Fam.TextBlock_Name:SetText(FText(game.role==1 and tr("Бармен","Bartender") or "Host"))
+            local name=game.role==1 and tr("Бармен","Bartender") or tr("Хост","Host")
+            if progressionEnabled then name=name..tr(" · Ур. "," · Lv. ")..progress.other.level end
+            board.Score_Fam.TextBlock_Name:SetText(FText(name))
             m.Board.Widget:RequestRenderUpdate()
             game.renamed=true
         end
@@ -836,7 +966,12 @@ local function run(m,h)
     end
     local q=turn(m)
     local p,b=m.Player.DrinkerStatus,m.Bartender.DrinkerStatus
-    if not game.pool and viewport("WB_MainGame_DrinkDeckBonus_C") then prepare(m) end
+    if progressionEnabled then
+        if progress.epoch~=game.progressEpoch or progress.generation~=game.generation then leave("progress session changed") return end
+        if not game.profileReady and not prepareProgress(m,q,h) then return end
+    elseif not game.pool and viewport("WB_MainGame_DrinkDeckBonus_C") then
+        prepare(m)
+    end
     local hp,bp=p,b
     if game.role==2 then hp,bp=b,p end
     q.p,q.b,q.pmax,q.bmax=hp.AlcoholCurrent,bp.AlcoholCurrent,hp.AlcoholMax,bp.AlcoholMax
@@ -844,11 +979,23 @@ local function run(m,h)
         q.result=hp.bBusted and (bp.bBusted and 3 or 2) or 1
         -- The drink animations update the two scores on different frames.
         if not q.endAt then q.endAt=now+1.6 end
-        if now>=q.endAt then
+        if progressionEnabled and now>q.endAt+30 and not nativeFinishReady(m,q) then
+            game.resultIncomplete=true
+            game.finished=now
+            log("terminal drink settlement timed out")
+            return
+        end
+        if now>=q.endAt and (not progressionEnabled or nativeFinishReady(m,q)) then
+            if progressionEnabled then
+                local facts={q.turn,q.dealNo,q.reveal.digest,q.p,q.b,q.pmax,q.bmax,q.result,
+                    hp.TotalAlcoholConsumed,bp.TotalAlcoholConsumed}
+                if not writeProgress("final",facts) then return end
+            end
             log("final "..q.p.." "..q.b.." winner "..q.result)
             game.finished=now
             local result=q.result==3 and tr("Ничья","Draw") or
                 (q.result==game.role and tr("Победа","Victory") or tr("Поражение","Defeat"))
+            game.resultLabel=result
             hud(h,result)
             return
         end
@@ -862,6 +1009,7 @@ local function run(m,h)
         deal(m,q)
         if not q.first then label=game.role==2 and tr("Ход хоста","Host’s turn") or tr("Ход бармена","Bartender’s turn")
         elseif q.deal then label=tr("Ваша раздача","Your deal") end
+        if progressionEnabled and q.turn==1 then label=label.."\n"..profileStatus() end
     elseif q.shuffled then
         syncShuffle(m,q)
         gateGlass(m,q)
@@ -886,12 +1034,21 @@ local function message()
     elseif status==4 then return tr("Связь прервана","Disconnected")
     elseif status==5 then return tr("Скопируй код комнаты","Copy a room code first")
     elseif status==6 then return tr("Проверь Steam и сеть","Check Steam and network")
-    elseif status==7 then return tr("Буфер обмена занят","Clipboard unavailable") end
+    elseif status==7 then return tr("Буфер обмена занят","Clipboard unavailable")
+    elseif status==8 then return tr("Нужна та же версия мода и игры","Use the same mod and game build")
+    elseif status==9 then return tr("Добавьте хоста в друзья Steam","Add the host as a Steam friend")
+    elseif status==10 then return tr("Войдите с другого аккаунта Steam","Use a different Steam account") end
     return ""
 end
 local function title(t)
     language()
-    local click,visible=nativeUI(t,nil,message())
+    local caption=progressionEnabled and status==3 and (progressMessage(role==1) or tr("Загружаем прогресс","Loading progression")) or message()
+    local click,visible=nativeUI(t,nil,caption)
+    if progressionEnabled and againKey and role==1 and (progress.phase==9 or progress.phase==7) then
+        againKey=nil
+        progressAction=nil
+        writeProgress(progress.phase==9 and "recover" or "retry")
+    end
     local cmd=click or menuKey
     menuKey=nil
     if not visible and not restartId then return end
@@ -899,8 +1056,9 @@ local function title(t)
     if status~=3 or (role~=1 and role~=2) then return end
     local id=restartId or (role==1 and tonumber(token:sub(1,7),16)+1 or peer[1])
     if not id or id<1 or id>300000000 then return end
+    if progressionEnabled and (progress.phase<1 or progress.phase>3) then return end
     if not game then
-        game={id=id,role=role}
+        game={id=id,role=role,generation=progress.generation,progressEpoch=progress.epoch}
         publish()
         log("linked "..role)
     end
@@ -913,8 +1071,10 @@ local function title(t)
 end
 local function tick()
     read()
+    readProgress()
     local t=viewport("WB_Title_C")
     if game and game.started and t and os.clock()-game.started>10 then
+        if progressionEnabled then nativeClearProfile() end
         game,round,pending=nil,nil,nil
         action("leave")
     elseif t and not (game and game.started) then
@@ -924,7 +1084,9 @@ local function tick()
     end
     if game or not restartId then publish() end
 end
-RegisterKeyBind(Key.F9,function() if game and game.finished then againKey=true end end)
+RegisterKeyBind(Key.F9,function()
+    if (game and game.finished) or (progressionEnabled and role==1 and (progress.phase==9 or progress.phase==7)) then againKey=true end
+end)
 for k,v in pairs({F5="host",F6="join",F8="leave"}) do
     RegisterKeyBind(Key[k],function()
         if not (game and game.started) then menuKey=v

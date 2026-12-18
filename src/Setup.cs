@@ -23,7 +23,7 @@ namespace PGST
         internal Setup(string game,string root,string desktopPath)
         {
             desktop=desktopPath;
-            Text="PGST Native 0.4.1";
+            Text="PGST Native 0.5.1";
             Font=new Font("Segoe UI",10);
             AutoScaleMode=AutoScaleMode.Dpi;
             BackColor=Color.White;

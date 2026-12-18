@@ -89,7 +89,7 @@ local function checkMatch()
         return
     end
     if game.lost then
-        if scenario=="drop" and not pending then
+        if (scenario=="drop" or scenario=="campaign-drop") and not pending then
             if not check then record("released") check=true end
         else error("connection lost "..game.lost) end
         return
@@ -122,7 +122,20 @@ local function checkMatch()
         if scenario=="rematch" then againKey=true end
         return
     end
-    if game.finished then return end
+    if game.finished then
+        if scenario=="progression" and progress.phase==6 and not game.qaSaved then
+            game.qaSaved=true
+            record("saved",progress.revision,progress.mine.xp,progress.mine.level,progress.mine.limit,progress.award)
+            againKey=true
+        end
+        return
+    end
+    if progressionEnabled and game.pool and not game.qaProfile then
+        game.qaProfile=true
+        record("profile",game.generation,progress.revision,progress.mine.xp,progress.mine.level,
+            progress.mine.limit,progress.other.level,progress.other.limit)
+    end
+    if progressionEnabled and not game.profileReady then return end
     if paired(q) and not q.ready then
         assert(peer[9]==0 and peer[10]==0 and peer[11]==0,"premature preview")
         if peer[8]==0 then
@@ -166,10 +179,10 @@ local function checkMatch()
         StaticFindObject("/Script/Engine.Default__GameplayStatics"):SetGlobalTimeDilation(getpc(),3)
         game.accelerated=true
     end
-    if q.first and (scenario=="power" or scenario=="long" or pair) and q.deal and not q.play and not q.fixture and os.clock()-q.changed>0.4 then
+    if q.first and (scenario=="power" or scenario=="long" or scenario=="progression" or pair) and q.deal and not q.play and not q.fixture and os.clock()-q.changed>0.4 then
         local a=running("GA_MainGameState_PlayDrinkToBoard_C")
         if a and same(a["WB Choise"],q.offer) then
-            local ids=(scenario=="power" or (pair and q.turn==2)) and {20,20,20} or {10,10,10}
+            local ids=(scenario=="power" or scenario=="progression" or (pair and q.turn==2)) and {20,20,20} or {10,10,10}
             assert(setOffer(m,ids,a),"offer fixture")
             q.fixture=true q.deal=ids
         end
@@ -233,7 +246,7 @@ local function checkMatch()
         end
         return
     end
-    if not host and (scenario=="timeout" or scenario=="drop") then return end
+    if not host and (scenario=="timeout" or scenario=="drop" or scenario=="campaign-drop") then return end
     if not q.slots then return end
     if q.choosing and not q.checked then
         for i=1,3 do

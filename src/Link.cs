@@ -11,12 +11,26 @@ using System.Text;
 
 namespace PGST
 {
+    internal sealed class SteamInviteException : InvalidOperationException
+    {
+        internal readonly bool SameAccount;
+
+        internal SteamInviteException(bool sameAccount)
+            : base(sameAccount ? "Your friend needs a different Steam account." : "Add the host as a Steam friend first.")
+        {
+            SameAccount = sameAccount;
+        }
+    }
+
     /// <summary>One private duel. Call all methods, including Dispose, on the UI thread.</summary>
     public sealed class Link : IDisposable
     {
         public string Code { get; private set; }
         public string Status { get; private set; }
         public bool Connected { get; private set; }
+        internal ulong ConnectionId { get { return Connected ? session : 0; } }
+        internal ulong LocalSteamId { get { return Connected && !local ? wire.Id : 0; } }
+        internal ulong RemoteSteamId { get { return Connected && !local ? peer : 0; } }
         public event Action<string> Received;
 
         public static Link Host(string dllPath, bool local)
@@ -386,12 +400,12 @@ namespace PGST
                 Id = Bind<ReadId>("ISteamUser_GetSteamID")(user);
                 if (Id == 0 || Bind<LoggedOn>("ISteamUser_BLoggedOn")(user) == 0)
                     throw new InvalidOperationException("Sign in to desktop Steam and go online first.");
-                if (Id == target) throw new InvalidOperationException("Your friend needs a different Steam account.");
+                if (Id == target) throw new SteamInviteException(true);
 
                 friends = Get("SteamFriends_v018");
                 isFriend = Bind<HasFriend>("ISteamFriends_HasFriend");
                 if (target != 0 && isFriend(friends, target, Immediate) == 0)
-                    throw new InvalidOperationException("Add the host as a Steam friend first.");
+                    throw new SteamInviteException(false);
                 count = Bind<FriendCount>("ISteamFriends_GetFriendCount");
                 friendAt = Bind<FriendAt>("ISteamFriends_GetFriendByIndex");
                 messages = Get("SteamNetworkingMessages_SteamAPI_v002");

@@ -19,8 +19,11 @@ build.mkdir(exist_ok=True)
 
 def compile_for_test(name, main):
     path = build / (name + ".exe")
+    sources = [src / name for name in ("Link.cs", "Bridge.cs", "CampaignCoordinator.cs",
+               "CampaignStore.cs", "ProgressionRules.cs")]
     subprocess.run([compiler, "/nologo", "/platform:x64", "/warnaserror", "/define:TEST",
-                    "/out:" + str(path), src / "Link.cs", src / "Bridge.cs", main], check=True)
+                    "/r:System.Runtime.Serialization.dll", "/out:" + str(path),
+                    *sources, main], check=True)
     return path
 
 
@@ -87,7 +90,7 @@ def run(profile):
         host.write(0)
         until(lambda: host.read(1), 3)
         prefix, target, key = clipboard.read_text(encoding="ascii").split(".")
-        assert prefix == "N4-PGSTL1"
+        assert prefix == "N6-27430232-PGSTL1"
         relay = Relay(("127.0.0.1", int(target)), profile=profile, seed=37).start()
         clipboard.write_text(f"{prefix}.{relay.port}.{key}", encoding="ascii")
         guest = Client(root, 2, clipboard)
